@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  BarChart3,
   Download,
   FileDown,
   FileUp,
@@ -27,6 +28,7 @@ interface HeaderProps {
   isExporting: boolean;
   onExportJson: () => void;
   onImportJson: (file: File) => void;
+  onOpenStats: () => void;
   onClearAll: () => void;
 }
 
@@ -44,6 +46,7 @@ export const Header: React.FC<HeaderProps> = ({
   isExporting,
   onExportJson,
   onImportJson,
+  onOpenStats,
   onClearAll,
 }) => {
   const strings = t(language);
@@ -185,6 +188,17 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <Download size={15} />
             <span>{isExporting ? strings.exporting : strings.exportAll}</span>
+          </button>
+
+          {/* Usage Stats */}
+          <button
+            type="button"
+            className="btn-wuwa btn-ghost"
+            onClick={onOpenStats}
+            title={strings.statsBtnTip}
+          >
+            <BarChart3 size={15} />
+            <span className="hide-sm">{strings.statsBtn}</span>
           </button>
 
           {/* Language Toggle */}

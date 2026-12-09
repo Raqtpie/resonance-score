@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:worker": "npm run build && npx wrangler dev --port 8787 --ip 127.0.0.1",
+    "d1:init:local": "npx wrangler d1 migrations apply resonance-stats --local",
+    "d1:init:remote": "npx wrangler d1 migrations apply resonance-stats --remote",
     "build": "tsc -b && vite build",
+    "deploy": "npm run build && npx wrangler deploy",
     "preview": "vite preview",
     "sync:characters": "node scripts/sync-encore.mjs"
   },

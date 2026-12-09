@@ -2,11 +2,17 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CharacterPickerModal } from './components/CharacterPickerModal';
 import { CommandDeck } from './components/CommandDeck';
 import { Header } from './components/Header';
+import { StatsModal } from './components/StatsModal';
 import { TimelineSection } from './components/TimelineSection';
 import { CHARACTER_MAP } from './data/characters';
 import { ELEMENT_META, t } from './i18n';
 import { useRotationStore } from './store/useRotationStore';
 import type { LaneId, RotationSnapshot, SwapType, TimelineId } from './types';
+import {
+  trackEvent,
+  trackSessionActiveUse,
+  trackSessionVisit,
+} from './utils/analytics';
 import { MIN_OVERLAP_PX } from './utils/connections';
 import { exportElementAsPng } from './utils/exportPng';
 
@@ -15,8 +21,32 @@ export function App() {
   const strings = t(store.language);
 
   const [pickerSlot, setPickerSlot] = useState<LaneId | null>(null);
+  const [statsOpen, setStatsOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const fullBoardRef = useRef<HTMLDivElement>(null);
+
+  const getSquadSummary = () => {
+    const names = store.snapshot.characters
+      .map((id) => {
+        if (!id) return null;
+        const c = CHARACTER_MAP[id];
+        return c ? (store.language === 'zh' ? c.shortNameZh : c.shortNameEn) : null;
+      })
+      .filter((n): n is string => Boolean(n));
+    return names.join(' · ') || store.snapshot.title || 'Empty Squad';
+  };
+
+  const markActiveUse = (actionHint?: string) => {
+    const squad = getSquadSummary();
+    const detail = actionHint ? `${actionHint} (${squad})` : squad;
+    trackSessionActiveUse(store.language, detail, store.snapshot.characters);
+  };
+
+  // Record 1 deduplicated visit per browser session
+  useEffect(() => {
+    trackSessionVisit(store.language);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Global keyboard shortcuts (Esc, Delete, Ctrl/Cmd+Z undo/redo)
   useEffect(() => {
@@ -100,6 +130,7 @@ export function App() {
       overlapEnd - overlapStart >= MIN_OVERLAP_PX ? 'quickswap' : 'intro';
 
     store.addConnection(timeline, src.id, dst.id, inferredType);
+    markActiveUse('Link');
     store.setLinkDraft(null);
   };
 
@@ -108,6 +139,11 @@ export function App() {
     store.clearSelection();
     try {
       await exportElementAsPng(el, filename);
+      trackEvent('export_single_png', {
+        lang: store.language,
+        detail: `${filename} · ${getSquadSummary()}`,
+        characters: store.snapshot.characters,
+      });
     } finally {
       setIsExporting(false);
     }
@@ -122,6 +158,11 @@ export function App() {
         .replace(/[\\/:*?"<>|]/g, '-')
         .trim();
       await exportElementAsPng(fullBoardRef.current, safeTitle || 'resonance-score');
+      trackEvent('export_full_png', {
+        lang: store.language,
+        detail: getSquadSummary(),
+        characters: store.snapshot.characters,
+      });
     } finally {
       setIsExporting(false);
     }
@@ -137,6 +178,11 @@ export function App() {
     a.download = `${(store.snapshot.title || 'resonance-score').trim()}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    trackEvent('export_json', {
+      lang: store.language,
+      detail: getSquadSummary(),
+      characters: store.snapshot.characters,
+    });
   };
 
   const handleImportJson = (file: File) => {
@@ -154,6 +200,11 @@ export function App() {
           throw new Error('Invalid schema');
         }
         store.loadPreset(parsed);
+        trackEvent('import_json', {
+          lang: store.language,
+          detail: parsed.title || file.name,
+          characters: parsed.characters,
+        });
       } catch {
         window.alert(strings.importError);
       }
@@ -178,11 +229,18 @@ export function App() {
         canRedo={store.canRedo}
         onUndo={store.undo}
         onRedo={store.redo}
-        onLoadPreset={store.loadPreset}
+        onLoadPreset={(data) => {
+          store.loadPreset(data);
+          trackEvent('load_preset', {
+            lang: store.language,
+            detail: data.title,
+          });
+        }}
         onExportFullPng={handleExportFullPng}
         isExporting={isExporting}
         onExportJson={handleExportJson}
         onImportJson={handleImportJson}
+        onOpenStats={() => setStatsOpen(true)}
         onClearAll={store.clearAll}
       />
 
@@ -193,10 +251,14 @@ export function App() {
           roles={store.roles}
           activeLane={store.activeLane}
           onOpenPicker={(slot) => setPickerSlot(slot)}
-          onClearSlot={(slot) => store.setCharacter(slot, null)}
-          onQuickAddSkill={(skillType) =>
-            store.addBlock(store.selectedTimeline, store.activeLane, skillType)
-          }
+          onClearSlot={(slot) => {
+            store.setCharacter(slot, null);
+            markActiveUse('Clear Slot');
+          }}
+          onQuickAddSkill={(skillType) => {
+            store.addBlock(store.selectedTimeline, store.activeLane, skillType);
+            markActiveUse(`Add ${skillType}`);
+          }}
         />
 
         {/* Exportable Rotation Board (Startup + Loop) */}
@@ -277,36 +339,57 @@ export function App() {
                 store.setActiveLane(lane);
               }}
               onOpenPicker={(slot) => setPickerSlot(slot)}
-              onChangeRole={(slot, role) => store.setRole(slot, role)}
-              onAutoArrange={() => store.autoArrange(tlId)}
-              onDropSkill={(lane, type, startTime) =>
-                store.addBlock(tlId, lane, type, startTime)
-              }
+              onChangeRole={(slot, role) => {
+                store.setRole(slot, role);
+                markActiveUse('Change Role');
+              }}
+              onAutoArrange={() => {
+                store.autoArrange(tlId);
+                markActiveUse('Auto Tidy');
+                trackEvent('auto_arrange', {
+                  lang: store.language,
+                  detail: `${tlId} · ${getSquadSummary()}`,
+                });
+              }}
+              onDropSkill={(lane, type, startTime) => {
+                store.addBlock(tlId, lane, type, startTime);
+                markActiveUse(`Drop ${type}`);
+              }}
               onSelectBlock={(blockId, opts) => store.selectBlock(tlId, blockId, opts)}
               onClearSelection={store.clearSelection}
               onLinkBlockClick={(blockId) => handleLinkBlockClick(tlId, blockId)}
               onToggleLinkSource={(blockId) => handleToggleLinkSource(tlId, blockId)}
-              onDirectConnect={(srcId, dstId, type) =>
-                store.addConnection(tlId, srcId, dstId, type)
-              }
+              onDirectConnect={(srcId, dstId, type) => {
+                store.addConnection(tlId, srcId, dstId, type);
+                markActiveUse('Connect');
+              }}
               onCancelLinkMode={() => store.setLinkDraft(null)}
               onStartHistoryCheckpoint={store.pushHistoryCheckpoint}
-              onBatchMove={(updates) => store.updateBlocksBatch(tlId, updates, false)}
-              onResizeBlock={(blockId, ns, nd) =>
-                store.resizeBlock(tlId, blockId, ns, nd)
-              }
-              onRenameBlock={(blockId, label) =>
-                store.updateBlock(tlId, blockId, { label }, true)
-              }
-              onDeleteBlocks={(blockIds) => store.removeBlocks(tlId, blockIds)}
+              onBatchMove={(updates) => {
+                store.updateBlocksBatch(tlId, updates, false);
+                markActiveUse('Move Skill');
+              }}
+              onResizeBlock={(blockId, ns, nd) => {
+                store.resizeBlock(tlId, blockId, ns, nd);
+                markActiveUse('Resize Skill');
+              }}
+              onRenameBlock={(blockId, label) => {
+                store.updateBlock(tlId, blockId, { label }, true);
+                markActiveUse('Rename Skill');
+              }}
+              onDeleteBlocks={(blockIds) => {
+                store.removeBlocks(tlId, blockIds);
+                markActiveUse('Delete Skill');
+              }}
               onSelectConnection={(connId) =>
                 store.setSelectedConnection(
                   connId ? { timeline: tlId, connectionId: connId } : null
                 )
               }
-              onUpdateConnection={(connId, patch) =>
-                store.updateConnection(tlId, connId, patch)
-              }
+              onUpdateConnection={(connId, patch) => {
+                store.updateConnection(tlId, connId, patch);
+                markActiveUse('Edit Link');
+              }}
               onSnapConnection={(connId, mode) =>
                 store.snapConnectionBlocks(tlId, connId, mode)
               }
@@ -329,9 +412,18 @@ export function App() {
         assignedCharacters={store.snapshot.characters}
         language={store.language}
         onSelect={(charId) => {
-          if (pickerSlot !== null) store.setCharacter(pickerSlot, charId);
+          if (pickerSlot !== null) {
+            store.setCharacter(pickerSlot, charId);
+            markActiveUse('Select Resonator');
+          }
         }}
         onClose={() => setPickerSlot(null)}
+      />
+
+      <StatsModal
+        isOpen={statsOpen}
+        language={store.language}
+        onClose={() => setStatsOpen(false)}
       />
     </div>
   );
