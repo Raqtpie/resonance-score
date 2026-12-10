@@ -16,6 +16,11 @@ interface D1Database {
   batch<T = unknown>(statements: D1PreparedStatement[]): Promise<Array<{ results: T[] }>>;
 }
 
+interface ExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException(): void;
+}
+
 export interface Env {
   DB?: D1Database;
   ASSETS?: { fetch(req: Request): Promise<Response> };
@@ -54,6 +59,55 @@ const LOGGED_EVENTS = new Set<TrackEventName>([
 const BOT_UA_RE =
   /\b(curl|wget|python-requests|go-http-client|scrapy|httpclient|java\/|masscan|zgrab|censys|nmap|sqlmap|nikto|nuclei)\b/i;
 
+const ALLOWED_PROD_ORIGINS = new Set([
+  'https://phronono.xyz',
+  'https://www.phronono.xyz',
+  'https://wuwa.raqtpie.workers.dev',
+]);
+
+const MAX_EVENT_BODY_BYTES = 2048;
+const STATS_CACHE_TTL_SECONDS = 30;
+const RETENTION_VISITORS_DAYS = 45;
+const RETENTION_EVENTS_ROWS = 400;
+
+function isAllowedOriginUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (ALLOWED_PROD_ORIGINS.has(parsed.origin)) return true;
+    // Allow local Wrangler / Vite development only on loopback hosts
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '[::1]')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isSameSiteBrowserRequest(request: Request): boolean {
+  const secFetchSite = request.headers.get('sec-fetch-site');
+  if (secFetchSite && secFetchSite === 'cross-site') {
+    return false;
+  }
+
+  const origin = request.headers.get('origin');
+  if (origin) {
+    return isAllowedOriginUrl(origin);
+  }
+
+  const referer = request.headers.get('referer');
+  if (referer) {
+    return isAllowedOriginUrl(referer);
+  }
+
+  return false;
+}
+
 function getBeijingDate(offsetDays = 0): string {
   const ms = Date.now() + 8 * 3600_000 + offsetDays * 86_400_000;
   return new Date(ms).toISOString().slice(0, 10);
@@ -64,12 +118,17 @@ function getBeijingTimestamp(): string {
   return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      ...extraHeaders,
     },
   });
 }
@@ -89,9 +148,28 @@ async function handleTrackEvent(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ ok: true, ignored: 'bot' }, 200);
   }
 
+  if (!isSameSiteBrowserRequest(request)) {
+    return jsonResponse({ ok: false, ignored: 'origin' }, 403);
+  }
+
+  const contentLength = Number(request.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_EVENT_BODY_BYTES) {
+    return jsonResponse({ ok: false, error: 'payload_too_large' }, 413);
+  }
+
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    return jsonResponse({ ok: false, error: 'invalid_body' }, 400);
+  }
+  if (!rawText || rawText.length > MAX_EVENT_BODY_BYTES) {
+    return jsonResponse({ ok: false, error: 'payload_too_large' }, 413);
+  }
+
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    body = JSON.parse(rawText) as Record<string, unknown>;
   } catch {
     return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
   }
@@ -159,22 +237,26 @@ async function handleTrackEvent(request: Request, env: Env): Promise<Response> {
 
   await env.DB.batch(stmts);
 
-  // Periodically prune events_log beyond latest 400 rows
-  if (LOGGED_EVENTS.has(event) && Math.random() < 0.08) {
-    await env.DB.prepare(
-      'DELETE FROM events_log WHERE id < COALESCE((SELECT id FROM events_log ORDER BY id DESC LIMIT 1 OFFSET 400), 0)'
-    ).run();
+  // Periodically prune old daily_visitors (>45d) and events_log (>400 rows)
+  if (Math.random() < 0.05) {
+    const cutoffDate = getBeijingDate(-RETENTION_VISITORS_DAYS);
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM daily_visitors WHERE date < ?').bind(cutoffDate),
+      env.DB.prepare(
+        `DELETE FROM events_log WHERE id < COALESCE((SELECT id FROM events_log ORDER BY id DESC LIMIT 1 OFFSET ${RETENTION_EVENTS_ROWS}), 0)`
+      ),
+    ]);
   }
 
   return jsonResponse({ ok: true });
 }
 
-async function handleGetStats(env: Env): Promise<Response> {
+async function queryStatsPayload(env: Env): Promise<Record<string, unknown>> {
   if (!env.DB) {
-    return jsonResponse({
+    return {
       available: false,
       reason: 'db_not_bound',
-    });
+    };
   }
 
   const today = getBeijingDate();
@@ -210,7 +292,6 @@ async function handleGetStats(env: Env): Promise<Response> {
     totalsMap.set(r.metric, Number(r.total) || 0);
   }
 
-  // Build continuous 14-day timeline
   const dailyMap = new Map<string, Record<string, number>>();
   for (let offset = -13; offset <= 0; offset++) {
     dailyMap.set(getBeijingDate(offset), {});
@@ -251,7 +332,7 @@ async function handleGetStats(env: Env): Promise<Response> {
   const singlePng = totalsMap.get('export_single_png') ?? 0;
   const exportJson = totalsMap.get('export_json') ?? 0;
 
-  return jsonResponse({
+  return {
     available: true,
     todayDate: today,
     summary: {
@@ -280,11 +361,72 @@ async function handleGetStats(env: Env): Promise<Response> {
     languages,
     topCharacters,
     recentEvents: recentRes.results,
+  };
+}
+
+async function handleGetStats(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  if (!env.DB) {
+    return jsonResponse({ available: false, reason: 'db_not_bound' });
+  }
+
+  // Edge cache /api/stats for 30s to shield D1 from read bursts or rapid refresh spam
+  const url = new URL(request.url);
+  const cacheKey = new Request(`${url.origin}/api/stats`, { method: 'GET' });
+  const cache = (caches as unknown as { default?: Cache }).default;
+
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        const body = await hit.text();
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-stats-cache': 'HIT',
+          },
+        });
+      }
+    } catch {
+      // fallback cleanly if Cache API unavailable
+    }
+  }
+
+  const payload = await queryStatsPayload(env);
+  const bodyJson = JSON.stringify(payload);
+
+  if (cache && ctx) {
+    try {
+      const toCache = new Response(bodyJson, {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': `public, max-age=${STATS_CACHE_TTL_SECONDS}`,
+        },
+      });
+      ctx.waitUntil(cache.put(cacheKey, toCache));
+    } catch {
+      // ignore cache put errors
+    }
+  }
+
+  return new Response(bodyJson, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-stats-cache': 'MISS',
+    },
   });
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/event' && request.method === 'POST') {
@@ -292,7 +434,7 @@ export default {
     }
 
     if (url.pathname === '/api/stats' && request.method === 'GET') {
-      return handleGetStats(env);
+      return handleGetStats(request, env, ctx);
     }
 
     if (url.pathname === '/api/health' && request.method === 'GET') {
